@@ -33,47 +33,50 @@ die(){   err "$*"; exit 1; }
 # --------------------------------------------------------------
 # 2️⃣  Interactive questionnaire (storage backend, S3 creds, domain)
 # --------------------------------------------------------------
+if [[ ! -t 0 ]]; then
+    die "This script requires interactive input. Please run: curl -fsSL https://raw.githubusercontent.com/sirnax/crispg/refs/heads/main/install_crispg.sh -o install_crispg.sh && sudo bash install_crispg.sh"
+fi
 while true; do
-    echo
-    echo "Select the object‑storage backend you want to use:"
-    echo "  1) MiniIO – local S3‑compatible server (quick dev mode)"
-    echo "  2) External S3 – any S3‑compatible endpoint (AWS, Wasabi, etc.)"
-    read -rp "Enter 1 or 2: " storage_choice
-    case "$storage_choice" in
-        1) STORAGE_TYPE="minio";   break ;;
-        2) STORAGE_TYPE="external"; break ;;
-        *) echo "❌  Please type 1 or 2." ;;
-    esac
-done
+     echo
+     echo "Select the object-storage backend you want to use:"
+     echo "  1) MiniIO - local S3-compatible server (quick dev mode)"
+     echo "  2) External S3 - any S3-compatible endpoint (AWS, Wasabi, etc.)"
+     read -rp "Enter 1 or 2: " storage_choice
+     case "$storage_choice" in
+         1) STORAGE_TYPE="minio";   break ;;
+         2) STORAGE_TYPE="external"; break ;;
+         *) echo "❌  Please type 1 or 2." ;;
+     esac
+ done
 
 if [[ "$STORAGE_TYPE" == "external" ]]; then
-    while true; do
-        read -rp "S3 endpoint URL (include https://, e.g. https://s3.amazonaws.com): " S3_ENDPOINT
-        [[ "$S3_ENDPOINT" =~ ^https?:// ]] && break || echo "❌  Must start with http:// or https://"
-    done
-    while true; do
-        read -rp "S3 bucket name (must already exist): " S3_BUCKET
-        [[ -n "$S3_BUCKET" ]] && break || echo "❌  Bucket name cannot be empty"
-    done
-    read -rp "S3 access key ID: " S3_ACCESS_KEY
-    read -rsp "S3 secret access key (input hidden): " S3_SECRET_KEY
-    echo
-else
-    # These placeholders will be replaced after MiniIO is installed
-    S3_ENDPOINT="http://127.0.0.1:9000"
-    S3_BUCKET="backend-data"
-    S3_ACCESS_KEY="minioadmin"
-    S3_SECRET_KEY="minioadmin"
-fi
+     while true; do
+         read -rp "S3 endpoint URL (include https://, e.g. https://s3.amazonaws.com): " S3_ENDPOINT
+         [[ "$S3_ENDPOINT" =~ ^https?:// ]] && break || echo "❌  Must start with http:// or https://"
+     done
+     while true; do
+         read -rp "S3 bucket name (must already exist): " S3_BUCKET
+         [[ -n "$S3_BUCKET" ]] && break || echo "❌  Bucket name cannot be empty"
+     done
+     read -rp "S3 access key ID: " S3_ACCESS_KEY
+     read -rsp "S3 secret access key (input hidden): " S3_SECRET_KEY
+     echo
+ else
+     # These placeholders will be replaced after MiniIO is installed
+     S3_ENDPOINT="http://127.0.0.1:9000"
+     S3_BUCKET="backend-data"
+     S3_ACCESS_KEY="minioadmin"
+     S3_SECRET_KEY="minioadmin"
+ fi
 
-while true; do
-    read -rp "Enter the FQDN that will point to this server (e.g. api.my-company.com): " DOMAIN_NAME
-    if [[ "$DOMAIN_NAME" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
-        break
-    else
-        echo "❌  Not a valid domain name – try again."
-    fi
-done
+ while true; do
+     read -rp "Enter the FQDN that will point to this server (e.g. api.my-company.com): " DOMAIN_NAME
+     if [[ "$DOMAIN_NAME" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+         break
+     else
+         echo "❌  Not a valid domain name - try again."
+     fi
+ done
 
 # --------------------------------------------------------------
 # 3️⃣  Write central YAML config (used later by the TUI)
@@ -285,7 +288,7 @@ log "Writing Caddyfile (domain = $DOMAIN_NAME) …"
 cat > /etc/caddy/Caddyfile <<EOF
 $DOMAIN_NAME {
     # ←  PostgreSQL pool (PgBouncer) – TLS‑terminated
-    reverse_proxy / pg_bouncer:6432 {
+    reverse_proxy / localhost:6432 {
         transport http {
             tls
             tls_insecure_skip_verify
@@ -344,9 +347,8 @@ sudo -u postgres psql -d demo <<'SQL'
 CREATE EXTENSION IF NOT EXISTS pg_cron;
 CREATE EXTENSION IF NOT EXISTS pg_partman;
 CREATE EXTENSION IF NOT EXISTS pg_stat_monitor;
+CREATE EXTENSION IF NOT EXISTS pg_repack;
 SQL
-apt-get install -yq pg-repack-17
-sudo -u postgres psql -d demo -c "CREATE EXTENSION IF NOT EXISTS pg_repack;"
 
 # --------------------------------------------------------------
 # 1️⃣3️⃣  Python virtual‑env & full‑featured TUI
@@ -635,7 +637,7 @@ if [[ ! -f "$CONFIG" ]]; then
     exit 1
 fi
 
-DOMAIN=$(awk '/domain:/ {print $2}' "$CONFIG")
+DOMAIN=$(awk '/domain:/ {print $2}' "$CONFIG" | tr -d '"')
 cat > backend.env <<EOF
 POSTGRES_HOST=127.0.0.1
 POSTGRES_PORT=5432
@@ -643,10 +645,10 @@ POSTGRES_DB=demo
 POSTGRES_USER=demo_user
 POSTGRES_PASSWORD=demo_pass
 
-S3_ENDPOINT=$(awk '/endpoint:/ {print $2}' "$CONFIG")
-S3_BUCKET=$(awk '/bucket:/ {print $2}' "$CONFIG")
-S3_ACCESS_KEY=$(awk '/access_key:/ {print $2}' "$CONFIG")
-S3_SECRET_KEY=$(awk '/secret_key:/ {print $2}' "$CONFIG")
+S3_ENDPOINT=$(awk '/endpoint:/ {print $2}' "$CONFIG" | tr -d '"')
+S3_BUCKET=$(awk '/bucket:/ {print $2}' "$CONFIG" | tr -d '"')
+S3_ACCESS_KEY=$(awk '/access_key:/ {print $2}' "$CONFIG" | tr -d '"')
+S3_SECRET_KEY=$(awk '/secret_key:/ {print $2}' "$CONFIG" | tr -d '"')
 
 # Public API – only works when the Dev‑API block is enabled in Caddy
 PUBLIC_API_URL=https://$DOMAIN/api/

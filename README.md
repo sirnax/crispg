@@ -32,7 +32,7 @@ All of the above runs **automatically** – you only answer three questions at
 bash
 
 ```bash
-curl -fsSL https://github.com/sirnax/crispg/main/install_crispg.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/sirnax/crispg/refs/heads/main/install_crispg.sh -o install_crispg.sh && sudo bash install_crispg.sh
 
 ```
 
