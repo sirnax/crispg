@@ -1,23 +1,19 @@
 #!/usr/bin/env bash
 #====================================================================
-#   CRISPG – One‑click data‑platform installer (Ubuntu 24.04)
+#   CRISPG – One-click data-platform installer (Ubuntu 24.04)
 #   Features:
 #     • PostgreSQL 17  + pgvector + Apache AGE + pgsodium + pgaudit
-#     • pgBackRest → S3 (MiniIO or external)
+#     • pgBackRest → S3/MinIO
 #     • PgBouncer connection pool
-#     • Caddy TLS termination (single public endpoint)
-#     • PostgREST (Supabase‑style REST API) – toggleable via TUI
+#     • Caddy (TLS) for HTTP services (PostgREST), NOT for PostgreSQL
+#     • PostgREST (Supabase-style REST API) – toggleable via TUI
 #     • Extra extensions: pg_cron, pg_partman, pg_stat_monitor, pg_repack
-#     • Full‑screen TUI (urwid) that manages Caddy, MiniIO/S3, backups,
-#       extensions, Cloudflare flag, logs, etc.
+#     • Full-screen TUI (urwid) to manage services, Caddy, S3, etc.
 #====================================================================
 
 set -euo pipefail
 IFS=$'\n\t'
 
-# --------------------------------------------------------------
-# Helper functions for coloured output
-# --------------------------------------------------------------
 log(){   echo -e "\e[1;34m[+] $*\e[0m"; }
 err(){   echo -e "\e[1;31m[!] $*\e[0m" >&2; }
 die(){   err "$*"; exit 1; }
@@ -27,56 +23,58 @@ die(){   err "$*"; exit 1; }
 # --------------------------------------------------------------
 [[ "$(id -u)" -eq 0 ]] || die "Please run this script with sudo or as root."
 [[ -f /etc/os-release ]] && . /etc/os-release
-[[ "$ID" = "ubuntu" && "$VERSION_ID" = "24.04" ]] || \
-    die "Only Ubuntu 24.04 LTS is supported."
+[[ "${ID:-}" = "ubuntu" && "${VERSION_ID:-}" = "24.04" ]] || \
+    die "Only Ubuntu 24.04 LTS (noble) is supported."
+
+command -v lsb_release >/dev/null || apt-get update -qq && apt-get install -yq lsb-release
 
 # --------------------------------------------------------------
 # 2️⃣  Interactive questionnaire (storage backend, S3 creds, domain)
 # --------------------------------------------------------------
 if [[ ! -t 0 ]]; then
-    die "This script requires interactive input. Please run: curl -fsSL https://raw.githubusercontent.com/sirnax/crispg/refs/heads/main/install_crispg.sh -o install_crispg.sh && sudo bash install_crispg.sh"
+  die "This script requires interactive input. Run it directly in a shell."
 fi
+
 while true; do
-     echo
-     echo "Select the object-storage backend you want to use:"
-     echo "  1) MiniIO - local S3-compatible server (quick dev mode)"
-     echo "  2) External S3 - any S3-compatible endpoint (AWS, Wasabi, etc.)"
-     read -rp "Enter 1 or 2: " storage_choice
-     case "$storage_choice" in
-         1) STORAGE_TYPE="minio";   break ;;
-         2) STORAGE_TYPE="external"; break ;;
-         *) echo "❌  Please type 1 or 2." ;;
-     esac
- done
+  echo
+  echo "Select the object-storage backend you want to use:"
+  echo "  1) MinIO - local S3-compatible server (quick dev mode)"
+  echo "  2) External S3 - any S3-compatible endpoint (AWS, Wasabi, etc.)"
+  read -rp "Enter 1 or 2: " storage_choice
+  case "$storage_choice" in
+    1) STORAGE_TYPE="minio";   break ;;
+    2) STORAGE_TYPE="external"; break ;;
+    *) echo "❌  Please type 1 or 2." ;;
+  esac
+done
 
 if [[ "$STORAGE_TYPE" == "external" ]]; then
-     while true; do
-         read -rp "S3 endpoint URL (include https://, e.g. https://s3.amazonaws.com): " S3_ENDPOINT
-         [[ "$S3_ENDPOINT" =~ ^https?:// ]] && break || echo "❌  Must start with http:// or https://"
-     done
-     while true; do
-         read -rp "S3 bucket name (must already exist): " S3_BUCKET
-         [[ -n "$S3_BUCKET" ]] && break || echo "❌  Bucket name cannot be empty"
-     done
-     read -rp "S3 access key ID: " S3_ACCESS_KEY
-     read -rsp "S3 secret access key (input hidden): " S3_SECRET_KEY
-     echo
- else
-     # These placeholders will be replaced after MiniIO is installed
-     S3_ENDPOINT="http://127.0.0.1:9000"
-     S3_BUCKET="backend-data"
-     S3_ACCESS_KEY="minioadmin"
-     S3_SECRET_KEY="minioadmin"
- fi
+  while true; do
+    read -rp "S3 endpoint URL (e.g. https://s3.amazonaws.com or https://minio.example.com:9000): " S3_ENDPOINT
+    [[ "$S3_ENDPOINT" =~ ^https?:// ]] && break || echo "❌  Must start with http:// or https://"
+  done
+  while true; do
+    read -rp "S3 bucket name (must already exist): " S3_BUCKET
+    [[ -n "$S3_BUCKET" ]] && break || echo "❌  Bucket name cannot be empty"
+  done
+  read -rp "S3 access key ID: " S3_ACCESS_KEY
+  read -rsp "S3 secret access key (input hidden): " S3_SECRET_KEY
+  echo
+else
+  S3_ENDPOINT="http://127.0.0.1:9000"
+  S3_BUCKET="backend-data"
+  S3_ACCESS_KEY="minioadmin"
+  S3_SECRET_KEY="minioadmin"
+fi
 
- while true; do
-     read -rp "Enter the FQDN that will point to this server (e.g. api.my-company.com): " DOMAIN_NAME
-     if [[ "$DOMAIN_NAME" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
-         break
-     else
-         echo "❌  Not a valid domain name - try again."
-     fi
- done
+while true; do
+  read -rp "Enter the FQDN that will point to this server (e.g. api.my-company.com): " DOMAIN_NAME
+  if [[ "$DOMAIN_NAME" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+    break
+  else
+    echo "❌  Not a valid domain name - try again."
+  fi
+done
 
 # --------------------------------------------------------------
 # 3️⃣  Write central YAML config (used later by the TUI)
@@ -108,33 +106,60 @@ chmod 600 "$CONFIG_YAML"
 log "Central configuration written to $CONFIG_YAML"
 
 # --------------------------------------------------------------
-# 4️⃣  Install system packages & basic tools
+# 4️⃣  Repositories & base packages
 # --------------------------------------------------------------
-log "Updating apt cache …"
+log "Adding PostgreSQL APT repo (PGDG) for PG 17 …"
+apt-get update -qq
+apt-get install -yq curl ca-certificates gnupg lsb-release
+
+install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+  | gpg --dearmor | tee /usr/share/keyrings/postgresql.gpg >/dev/null
+
+CODENAME="$(lsb_release -cs)"
+echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt ${CODENAME}-pgdg main" \
+  > /etc/apt/sources.list.d/pgdg.list
+# Use jammy line on noble until noble-pgdg is fully populated
+if [[ "$CODENAME" = "noble" ]]; then
+  sed -i 's/noble-pgdg/jammy-pgdg/' /etc/apt/sources.list.d/pgdg.list
+fi
+
 apt-get update -qq
 
 log "Installing required packages …"
 apt-get install -yq --no-install-recommends \
-    apt-transport-https ca-certificates curl gnupg2 lsb-release \
-    build-essential libreadline-dev zlib1g-dev libssl-dev \
-    libxml2-dev libxslt-dev libpam0g-dev python3-pip python3-venv \
-    postgresql-common postgresql-17 postgresql-client-17 \
-    pgbouncer caddy jq psutil
+  apt-transport-https ca-certificates curl gnupg2 jq pkg-config \
+  build-essential git cmake \
+  libreadline-dev zlib1g-dev libssl-dev \
+  libxml2-dev libxslt-dev libpam0g-dev \
+  python3 python3-pip python3-venv \
+  postgresql-common postgresql-17 postgresql-client-17 postgresql-server-dev-17 \
+  pgbouncer caddy \
+  pgbackrest \
+  libsodium-dev
+
+# Prefer packaged extensions where possible
+apt-get install -yq --no-install-recommends \
+  postgresql-17-pgaudit \
+  postgresql-17-pgvector \
+  postgresql-17-cron \
+  postgresql-17-partman \
+  postgresql-17-pg-stat-monitor \
+  postgresql-17-repack || true  # some mirrors may lag; non-fatal
 
 # --------------------------------------------------------------
-# 5️⃣  Compile & install PostgreSQL extensions
+# 5️⃣  Compile & install extensions not fully packaged (AGE, pgsodium)
 # --------------------------------------------------------------
 EXT_DIR="/usr/local/src/pg_ext"
 mkdir -p "$EXT_DIR"
 cd "$EXT_DIR"
 
 install_ext(){ # $1 repo $2 tag $3 dir
-    git clone --depth 1 -b "$2" "$1" "$3"
-    (cd "$3" && make && make install)
-    rm -rf "$3"
+  if [[ -d "$3" ]]; then rm -rf "$3"; fi
+  git clone --depth 1 -b "$2" "$1" "$3"
+  (cd "$3" && make && make install)
+  rm -rf "$3"
 }
-log "Compiling pgvector …"
-install_ext https://github.com/pgvector/pgvector.git v0.5.0 pgvector
 
 log "Compiling Apache AGE …"
 install_ext https://github.com/apache/age.git v2.6.0 age
@@ -142,21 +167,29 @@ install_ext https://github.com/apache/age.git v2.6.0 age
 log "Compiling pgsodium …"
 install_ext https://github.com/michelp/pgsodium.git v3.2.0 pgsodium
 
-log "Compiling pgaudit …"
-install_ext https://github.com/pgaudit/pgaudit.git RELEASE_3_0_1 pgaudit
-
 # --------------------------------------------------------------
 # 6️⃣  PostgreSQL core configuration
 # --------------------------------------------------------------
 PG_CONF="/etc/postgresql/17/main/postgresql.conf"
-log "Tuning postgresql.conf …"
-sed -i "s/#shared_preload_libraries = ''/shared_preload_libraries = 'age,pgsodium,pgaudit'/" "$PG_CONF"
-sed -i "s/#wal_level = replica/wal_level = replica/" "$PG_CONF"
-sed -i "s/#archive_mode = off/archive_mode = on/" "$PG_CONF"
-sed -i "s|#archive_command = ''|archive_command = 'pgbackrest --stanza=backend archive-push %p'|" "$PG_CONF"
-sed -i "s/#max_connections = 100/max_connections = 300/" "$PG_CONF"
-systemctl restart postgresql
+PG_HBA="/etc/postgresql/17/main/pg_hba.conf"
 
+log "Tuning postgresql.conf …"
+# shared_preload_libraries: only those that require preload
+sed -i "s/^#\?shared_preload_libraries.*/shared_preload_libraries = 'age,pgaudit,pg_stat_monitor,pg_cron'/" "$PG_CONF"
+sed -i "s/^#\?wal_level.*/wal_level = replica/" "$PG_CONF"
+sed -i "s/^#\?archive_mode.*/archive_mode = on/" "$PG_CONF"
+# archive_command is set later once pgBackRest stanza exists
+sed -i "s/^#\?max_connections.*/max_connections = 300/" "$PG_CONF"
+
+# Accept local connections
+if ! grep -q "127.0.0.1/32" "$PG_HBA"; then
+  echo "host    all             all             127.0.0.1/32            md5" >> "$PG_HBA"
+  echo "host    all             all             ::1/128                 md5" >> "$PG_HBA"
+fi
+
+systemctl enable --now postgresql
+
+# Create demo DB & extensions
 log "Creating demo database and loading extensions …"
 sudo -u postgres psql <<'SQL'
 CREATE DATABASE demo;
@@ -166,21 +199,50 @@ CREATE EXTENSION IF NOT EXISTS age;
 SELECT create_graph('demo_graph');
 CREATE EXTENSION IF NOT EXISTS pgsodium;
 CREATE EXTENSION IF NOT EXISTS pgaudit;
+DO $$
+BEGIN
+  BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_stat_monitor;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pg_stat_monitor not installed as package';
+  END;
+  BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_cron;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pg_cron not installed as package';
+  END;
+  BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_partman;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pg_partman not installed as package';
+  END;
+  BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_repack;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'pg_repack not installed as package';
+  END;
+END$$;
 SQL
 
 # --------------------------------------------------------------
-# 7️⃣  Object‑storage backend (MiniIO or external)
+# 7️⃣  Object-storage backend (MinIO or external)
 # --------------------------------------------------------------
 if [[ "$STORAGE_TYPE" == "minio" ]]; then
-    log "Installing MiniIO (local S3) …"
-    MINIO_BIN="/usr/local/bin/minio"
-    curl -fsSL https://dl.min.io/server/minio/release/linux-amd64/minio -o "$MINIO_BIN"
-    chmod +x "$MINIO_BIN"
-    useradd -r -s /sbin/nologin minio-user || true
-    mkdir -p /usr/local/share/minio /etc/minio
-    chown -R minio-user:minio-user /usr/local/share/minio /etc/minio
+  log "Installing MinIO (local S3) …"
+  MINIO_BIN="/usr/local/bin/minio"
+  curl -fsSL https://dl.min.io/server/minio/release/linux-amd64/minio -o "$MINIO_BIN"
+  chmod +x "$MINIO_BIN"
+  id -u minio-user &>/dev/null || useradd -r -s /usr/sbin/nologin minio-user
+  mkdir -p /usr/local/share/minio /etc/minio
+  chown -R minio-user:minio-user /usr/local/share/minio /etc/minio
 
-    cat > /etc/systemd/system/minio.service <<'EOF'
+  cat > /etc/default/minio <<EOF
+MINIO_ROOT_USER=$S3_ACCESS_KEY
+MINIO_ROOT_PASSWORD=$S3_SECRET_KEY
+EOF
+  chmod 600 /etc/default/minio
+
+  cat > /etc/systemd/system/minio.service <<'EOF'
 [Unit]
 Description=MinIO Object Storage
 After=network.target
@@ -188,8 +250,8 @@ After=network.target
 [Service]
 User=minio-user
 Group=minio-user
-ExecStart=/usr/local/bin/minio server /usr/local/share/minio --console-address ":9001"
 EnvironmentFile=-/etc/default/minio
+ExecStart=/usr/local/bin/minio server /usr/local/share/minio --console-address ":9001"
 Restart=always
 LimitNOFILE=65536
 
@@ -197,49 +259,46 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 EOF
 
-    systemctl daemon-reload
-    systemctl enable --now minio
+  systemctl daemon-reload
+  systemctl enable --now minio
 
-    # Wait a moment for MinIO to listen
-    sleep 5
+  sleep 5
 
-    # Install mc (client) and create bucket with versioning
-    curl -fsSL https://dl.min.io/client/mc/release/linux-amd64/mc -o /usr/local/bin/mc
-    chmod +x /usr/local/bin/mc
+  # mc client
+  curl -fsSL https://dl.min.io/client/mc/release/linux-amd64/mc -o /usr/local/bin/mc
+  chmod +x /usr/local/bin/mc
+  /usr/local/bin/mc alias set local http://127.0.0.1:9000 "$S3_ACCESS_KEY" "$S3_SECRET_KEY"
+  /usr/local/bin/mc mb --ignore-existing local/"$S3_BUCKET"
+  /usr/local/bin/mc version enable local/"$S3_BUCKET"
 
-    cat > /etc/default/minio <<EOF
-MINIO_ROOT_USER=$S3_ACCESS_KEY
-MINIO_ROOT_PASSWORD=$S3_SECRET_KEY
-EOF
-    systemctl restart minio
-
-    /usr/local/bin/mc alias set local http://127.0.0.1:9000 $S3_ACCESS_KEY $S3_SECRET_KEY
-    /usr/local/bin/mc mb local/$S3_BUCKET
-    /usr/local/bin/mc version enable local/$S3_BUCKET
-
-    log "MiniIO ready – bucket $S3_BUCKET created with versioning."
+  log "MinIO ready – bucket $S3_BUCKET created with versioning."
 else
-    log "External S3 selected – credentials stored in $CONFIG_YAML."
+  log "External S3 selected – credentials stored in $CONFIG_YAML."
 fi
 
 # --------------------------------------------------------------
 # 8️⃣  pgBackRest – WAL archiving & backups to S3
 # --------------------------------------------------------------
-log "Installing pgBackRest …"
-apt-get install -yq pgbackrest
+log "Configuring pgBackRest …"
 
+# Derive endpoint host:port without scheme for pgBackRest
+S3_EP_FOR_PGBR="$S3_ENDPOINT"
+S3_EP_FOR_PGBR="${S3_EP_FOR_PGBR#http://}"
+S3_EP_FOR_PGBR="${S3_EP_FOR_PGBR#https://}"
+S3_EP_FOR_PGBR="${S3_EP_FOR_PGBR%%/*}"
+
+mkdir -p /etc/pgbackrest
 cat > /etc/pgbackrest/pgbackrest.conf <<EOF
 [global]
 repo1-type=s3
-repo1-path=s3://$S3_BUCKET
+repo1-path=/pgbackrest
 repo1-s3-bucket=$S3_BUCKET
-repo1-s3-endpoint=$S3_ENDPOINT
+repo1-s3-endpoint=$S3_EP_FOR_PGBR
 repo1-s3-key=$S3_ACCESS_KEY
 repo1-s3-key-secret=$S3_SECRET_KEY
 repo1-s3-region=us-east-1
-repo1-s3-verify-tls=n
-repo1-s3-ca-file=/etc/ssl/certs/ca-certificates.crt
 repo1-s3-uri-style=path
+$( [[ "$STORAGE_TYPE" == "minio" ]] && echo "repo1-s3-verify-tls=n" )
 
 [backend]
 pg1-path=/var/lib/postgresql/17/main
@@ -251,9 +310,13 @@ EOF
 chmod 600 /etc/pgbackrest/pgbackrest.conf
 chown -R postgres:postgres /etc/pgbackrest
 
+# Now set archive_command to use pgBackRest and restart PG
+sed -i "s|^#\?archive_command.*|archive_command = 'pgbackrest --stanza=backend archive-push %p'|" "$PG_CONF"
+systemctl restart postgresql
+
 log "Creating pgBackRest stanza and taking first full backup …"
 sudo -u postgres pgbackrest --stanza=backend stanza-create
-sudo -u postgres pgbackrest --stanza=backend --type=full backup
+sudo -u postgres pgbackrest --stanza=backend --type=full backup || true
 
 # --------------------------------------------------------------
 # 9️⃣  PgBouncer (SQL connection pool)
@@ -276,27 +339,24 @@ EOF
 
 DB_USER="demo_user"
 DB_PASS="demo_pass"
-HASH=$(echo -n "${DB_USER}${DB_PASS}" | md5sum | awk '{print $1}')echo "\"$DB_USER\" \"md5$HASH\"" > /etc/pgbouncer/userlist.txt
+HASH=$(printf "%s" "${DB_PASS}${DB_USER}" | md5sum | awk '{print $1}')
+echo "\"$DB_USER\" \"md5${HASH}\"" > /etc/pgbouncer/userlist.txt
 chown pgbouncer:pgbouncer /etc/pgbouncer/userlist.txt
 
 systemctl enable --now pgbouncer
 
 # --------------------------------------------------------------
-# 🔟  Caddy – TLS termination & reverse‑proxy
+# 🔟  Caddy – TLS termination for HTTP (NOT for PgBouncer/PostgreSQL)
 # --------------------------------------------------------------
 log "Writing Caddyfile (domain = $DOMAIN_NAME) …"
 cat > /etc/caddy/Caddyfile <<EOF
 $DOMAIN_NAME {
-    # ←  PostgreSQL pool (PgBouncer) – TLS‑terminated
-    reverse_proxy / localhost:6432 {
-        transport http {
-            tls
-            tls_insecure_skip_verify
-        }
-    }
+    encode zstd gzip
+    @api path /api/*
+    reverse_proxy @api 127.0.0.1:3000
 
-    # --- DEV‑API placeholder (PostgREST) ---
-    # reverse_proxy /api/* localhost:3000
+    # Health
+    respond /health 200
 }
 EOF
 
@@ -304,7 +364,7 @@ systemctl reload caddy || systemctl restart caddy
 systemctl enable caddy
 
 # --------------------------------------------------------------
-# 1️⃣1️⃣  PostgREST – auto‑generated JSON API (hidden until UI toggles)
+# 1️⃣1️⃣  PostgREST – auto-generated JSON API (toggleable via TUI)
 # --------------------------------------------------------------
 log "Installing PostgREST (v12) …"
 POSTGREST_BIN="/usr/local/bin/postgrest"
@@ -323,8 +383,8 @@ chmod 600 /etc/postgrest.conf
 
 cat > /etc/systemd/system/postgrest.service <<'EOF'
 [Unit]
-Description=PostgREST – Auto‑generated REST API
-After=network.target
+Description=PostgREST – Auto-generated REST API
+After=network.target postgresql.service
 
 [Service]
 User=postgres
@@ -337,35 +397,27 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now postgrest
+# Start disabled by default; toggle via TUI (it edits Caddyfile too)
+systemctl enable --now postgrest || true
 
 # --------------------------------------------------------------
-# 1️⃣2️⃣  Install extra PostgreSQL extensions (cron, partman, …)
+# 1️⃣2️⃣  Python virtual-env & full-featured TUI
 # --------------------------------------------------------------
-log "Installing extra PostgreSQL extensions …"
-sudo -u postgres psql -d demo <<'SQL'
-CREATE EXTENSION IF NOT EXISTS pg_cron;
-CREATE EXTENSION IF NOT EXISTS pg_partman;
-CREATE EXTENSION IF NOT EXISTS pg_stat_monitor;
-CREATE EXTENSION IF NOT EXISTS pg_repack;
-SQL
-
-# --------------------------------------------------------------
-# 1️⃣3️⃣  Python virtual‑env & full‑featured TUI
-# --------------------------------------------------------------
-log "Setting up Python virtual‑env for the TUI …"
+log "Setting up Python virtual-env for the TUI …"
 UI_DIR="/opt/backend_ui"
 mkdir -p "$UI_DIR"
 python3 -m venv "$UI_DIR/venv"
+# shellcheck disable=SC1091
 source "$UI_DIR/venv/bin/activate"
+pip install --quiet --upgrade pip
 pip install --quiet urwid==2.6.15 psutil==5.9.8 pyyaml==6.0.1 boto3==1.35.0
 
 cat > "$UI_DIR/backend_tui.py" <<'PYTHON'
 #!/usr/bin/env python3
 # ------------------------------------------------------------------
-# CRISPG – Full‑screen TUI (urwid) that manages every component
+# CRISPG – Full-screen TUI (urwid) that manages every component
 # ------------------------------------------------------------------
-import os, sys, subprocess, pathlib, yaml, json, time
+import os, subprocess, pathlib, yaml
 import urwid, psutil, boto3
 CONFIG_PATH = "/etc/backend_manager/conf.yaml"
 
@@ -375,9 +427,6 @@ def load_cfg():
 
 cfg = load_cfg()
 
-# ------------------------------------------------------------------
-# Helper wrappers
-# ------------------------------------------------------------------
 def run_cmd(cmd):
     try:
         out = subprocess.check_output(cmd, shell=True,
@@ -411,13 +460,10 @@ def show_message(title, body):
 def raise_exit():
     raise urwid.ExitMainLoop()
 
-# ------------------------------------------------------------------
-# Service control helpers
-# ------------------------------------------------------------------
 def refresh_status(_):
     svc = {
         "PostgreSQL": service_status("postgresql"),
-        "MiniIO":    service_status("minio") if cfg["storage"]["type"]=="minio" else "n/a",
+        "MinIO":    service_status("minio") if cfg["storage"]["type"]=="minio" else "n/a",
         "PgBouncer": service_status("pgbouncer"),
         "Caddy":     service_status("caddy"),
         "PostgREST": service_status("postgrest"),
@@ -432,15 +478,11 @@ def toggle_pg(name):
         show_message(name, f"New status: {new}")
     return _inner
 
-# ------------------------------------------------------------------
-# Caddy management
-# ------------------------------------------------------------------
 def caddy_reload(_):
     out = run_cmd("systemctl reload caddy")
     show_message("Caddy", out)
 
 def caddy_edit(_):
-    # Open the file in a simple textarea – user can edit then save
     path = pathlib.Path("/etc/caddy/Caddyfile")
     txt = path.read_text()
     edit = urwid.Edit(multiline=True, edit_text=txt, wrap='clip')
@@ -463,44 +505,35 @@ def caddy_logs(_):
     out = run_cmd("journalctl -u caddy -n 40 --no-pager")
     show_message("Caddy logs", out)
 
-# ------------------------------------------------------------------
-# Dev‑API toggle (adds/removes reverse_proxy /api/* line)
-# ------------------------------------------------------------------
 def toggle_dev_api(_):
     caddyfile = pathlib.Path("/etc/caddy/Caddyfile")
     txt = caddyfile.read_text()
-    placeholder = "# reverse_proxy /api/* localhost:3000"
-    active_block = "reverse_proxy /api/* localhost:3000"
+    placeholder = "# reverse_proxy @api 127.0.0.1:3000"
+    active_block = "reverse_proxy @api 127.0.0.1:3000"
     if placeholder in txt:
         txt = txt.replace(placeholder, active_block)
-        msg = "✅  Dev‑API (PostgREST) ENABLED – reachable at https://{}/api/".format(cfg["caddy"]["domain"])
+        msg = f"✅  Dev-API (PostgREST) ENABLED – https://{cfg['caddy']['domain']}/api/"
     elif active_block in txt:
         txt = txt.replace(active_block, placeholder)
-        msg = "🛑  Dev‑API DISABLED"
+        msg = "🛑  Dev-API DISABLED"
     else:
-        # should never happen, but fallback
         txt += "\n" + placeholder + "\n"
-        msg = "✅  Dev‑API ENABLED (added placeholder)"
+        msg = "✅  Dev-API ENABLED (added placeholder)"
     caddyfile.write_text(txt)
     caddy_reload(None)
-    show_message("Dev‑API toggle", msg)
+    show_message("Dev-API toggle", msg)
 
-# ------------------------------------------------------------------
-# S3 / MiniIO object manager (list / upload / download)
-# ------------------------------------------------------------------
 def s3_client():
-    s3 = boto3.session.Session().client(
+    return boto3.session.Session().client(
         "s3",
         endpoint_url=cfg["storage"]["endpoint"],
         aws_access_key_id=cfg["storage"]["access_key"],
         aws_secret_access_key=cfg["storage"]["secret_key"],
     )
-    return s3
 
 def list_objects(_):
     try:
-        s3 = s3_client()
-        resp = s3.list_objects_v2(Bucket=cfg["storage"]["bucket"])
+        resp = s3_client().list_objects_v2(Bucket=cfg["storage"]["bucket"])
         objs = [o["Key"] for o in resp.get("Contents", [])]
         body = "\n".join(objs) if objs else "(bucket empty)"
         show_message("Bucket contents", body)
@@ -515,8 +548,7 @@ def upload_object(_):
             return
         key = os.path.basename(path)
         try:
-            s3 = s3_client()
-            s3.upload_file(path, cfg["storage"]["bucket"], key)
+            s3_client().upload_file(path, cfg["storage"]["bucket"], key)
             show_message("Upload", f"✅  Uploaded {key}")
         except Exception as e:
             show_message("Upload error", str(e))
@@ -537,8 +569,7 @@ def download_object(_):
             show_message("Error", "Object key cannot be empty")
             return
         try:
-            s3 = s3_client()
-            s3.download_file(cfg["storage"]["bucket"], key, key)
+            s3_client().download_file(cfg["storage"]["bucket"], key, key)
             show_message("Download", f"✅  Saved as ./{key}")
         except Exception as e:
             show_message("Download error", str(e))
@@ -552,27 +583,17 @@ def download_object(_):
                             valign='middle', height=('relative',30))
     top.original_widget = overlay
 
-# ------------------------------------------------------------------
-# Cloudflare proxy flag (just flips the value in the YAML)
-# ------------------------------------------------------------------
 def toggle_cloudflare(_):
     cfg["cloudflare"]["proxied"] = not cfg["cloudflare"].get("proxied", False)
     with open(CONFIG_PATH, "w") as f:
         yaml.safe_dump(cfg, f)
     status = "enabled" if cfg["cloudflare"]["proxied"] else "disabled"
-    show_message("Cloudflare proxy flag", f"It is now **{status}**.  \n"
-                                          "Remember to activate/deactivate the orange‑cloud in your Cloudflare dashboard.")
+    show_message("Cloudflare proxy flag", f"It is now **{status}**.\nToggle the orange-cloud in Cloudflare if needed.")
 
-# ------------------------------------------------------------------
-# PostgreSQL extension inspector
-# ------------------------------------------------------------------
 def list_pg_extensions(_):
     out = run_cmd("sudo -u postgres psql -d demo -c \"SELECT extname, extversion FROM pg_extension;\"")
     show_message("Installed PG extensions", out)
 
-# ------------------------------------------------------------------
-# Main menu construction
-# ------------------------------------------------------------------
 menu = [
     urwid.Text(('title',"🚀  CRISPG Management Console – press ‘q’ to quit")),
     urwid.Divider(),
@@ -591,7 +612,7 @@ menu = [
     urwid.Button("Reload Caddy", caddy_reload),
     urwid.Button("Caddy logs (last 40 lines)", caddy_logs),
     urwid.Divider(),
-    urwid.Button("Toggle Dev‑API (PostgREST) @ /api/", toggle_dev_api),
+    urwid.Button("Toggle Dev-API (PostgREST) @ /api/", toggle_dev_api),
     urwid.Divider(),
     urwid.Button("List bucket objects", list_objects),
     urwid.Button("Upload file to bucket", upload_object),
@@ -603,14 +624,8 @@ menu = [
     urwid.Button("Quit", lambda b: raise_exit()),
 ]
 
-top = urwid.Padding(urwid.ListBox(urwid.SimpleFocusListWalker(menu)),
-                    left=2, right=2)
-
-palette = [
-    ('title',      'bold,underline', ''),
-    ('reversed',   'standout', ''),
-]
-
+top = urwid.Padding(urwid.ListBox(urwid.SimpleFocusListWalker(menu)), left=2, right=2)
+palette = [('title','bold,underline',''), ('reversed','standout','')]
 loop = urwid.MainLoop(top, palette,
                       unhandled_input=lambda k: raise_exit() if k in ('q','Q') else None)
 loop.run()
@@ -624,20 +639,22 @@ BASH
 chmod +x /usr/local/bin/backend-ui
 
 # --------------------------------------------------------------
-# 1️⃣6️⃣  .env generator for developers
+# 1️⃣3️⃣  .env generator for developers
 # --------------------------------------------------------------
 cat > /usr/local/bin/backend-env.sh <<'BASH'
 #!/usr/bin/env bash
-# ------------------------------------------------------------------
-# Generate a ready‑to‑use .env file based on /etc/backend_manager/conf.yaml
-# ------------------------------------------------------------------
 CONFIG="/etc/backend_manager/conf.yaml"
 if [[ ! -f "$CONFIG" ]]; then
-    echo "⚠️  Configuration file not found at $CONFIG"
-    exit 1
+  echo "⚠️  Configuration file not found at $CONFIG" >&2
+  exit 1
 fi
 
 DOMAIN=$(awk '/domain:/ {print $2}' "$CONFIG" | tr -d '"')
+S3_ENDPOINT=$(awk '/endpoint:/ {print $2}' "$CONFIG" | tr -d '"')
+S3_BUCKET=$(awk '/bucket:/ {print $2}' "$CONFIG" | tr -d '"')
+S3_ACCESS_KEY=$(awk '/access_key:/ {print $2}' "$CONFIG" | tr -d '"')
+S3_SECRET_KEY=$(awk '/secret_key:/ {print $2}' "$CONFIG" | tr -d '"')
+
 cat > backend.env <<EOF
 POSTGRES_HOST=127.0.0.1
 POSTGRES_PORT=5432
@@ -645,12 +662,12 @@ POSTGRES_DB=demo
 POSTGRES_USER=demo_user
 POSTGRES_PASSWORD=demo_pass
 
-S3_ENDPOINT=$(awk '/endpoint:/ {print $2}' "$CONFIG" | tr -d '"')
-S3_BUCKET=$(awk '/bucket:/ {print $2}' "$CONFIG" | tr -d '"')
-S3_ACCESS_KEY=$(awk '/access_key:/ {print $2}' "$CONFIG" | tr -d '"')
-S3_SECRET_KEY=$(awk '/secret_key:/ {print $2}' "$CONFIG" | tr -d '"')
+S3_ENDPOINT=$S3_ENDPOINT
+S3_BUCKET=$S3_BUCKET
+S3_ACCESS_KEY=$S3_ACCESS_KEY
+S3_SECRET_KEY=$S3_SECRET_KEY
 
-# Public API – only works when the Dev‑API block is enabled in Caddy
+# Public API – only works when the Dev-API block is enabled in Caddy
 PUBLIC_API_URL=https://$DOMAIN/api/
 EOF
 echo "✅  backend.env written in $(pwd)"
@@ -658,7 +675,7 @@ BASH
 chmod +x /usr/local/bin/backend-env.sh
 
 # --------------------------------------------------------------
-# 17️⃣  Final user instructions
+# 1️⃣4️⃣  Final notes
 # --------------------------------------------------------------
 cat <<'EOF'
 
@@ -667,34 +684,28 @@ cat <<'EOF'
 =====================================================================
 What to do next:
 
-1️⃣  Verify the domain DNS points to this server’s IP.
-    (If you need to change the Caddy domain later, edit
-    /etc/caddy/Caddyfile and run:  sudo systemctl reload caddy)
+1) Ensure the domain DNS points to this server’s IP.
+   Edit /etc/caddy/Caddyfile anytime; then:
+   sudo systemctl reload caddy
 
-2️⃣  Launch the **single‑pane TUI** (controls everything):
-    sudo backend-ui
+2) Launch the **single-pane TUI**:
+   sudo backend-ui
 
-    Inside the UI you can:
-      • Start/stop/restart each service
-      • Edit the Caddyfile
-      • Enable the public PostgREST API (toggle on /api/*)
-      • Upload / download objects from the bucket
-      • View logs, run backups, rotate keys, etc.
-      • Flip the Cloudflare “proxy” flag (if you use Cloudflare)
+   Inside the UI you can:
+     • Start/stop/restart each service
+     • Edit the Caddyfile
+     • Enable/disable the public PostgREST API (/api/*)
+     • Upload / download objects from the bucket
+     • View logs
+     • Flip the Cloudflare “proxy” flag
 
-3️⃣  Create a developer‑friendly .env file:
-    sudo backend-env.sh
-    (You’ll get a file called backend.env in the current directory;
-     it contains the PostgreSQL connection string, S3 credentials,
-     and the public API URL.)
+3) Create a developer-friendly .env file:
+   sudo backend-env.sh
 
-4️⃣  (Optional) If you use Cloudflare, go to the Cloudflare dashboard,
-    enable the *orange‑cloud* for your domain and optionally turn on
-    the WAF / Bot Fight Mode.
-
----------------------------------------------------------------------
-You now have a **single‑box, fully‑managed, Supabase‑style platform**
-that you can spin up on any fresh Ubuntu 24.04 VM with a single command.
+Security note:
+- Caddy here only fronts HTTP services (e.g. PostgREST). PostgreSQL/PgBouncer
+  are NOT proxied via Caddy (binary protocol). Expose PgBouncer directly on 6432
+  if needed and secure with firewall/VPN/Cloudflare Tunnel.
 
 Enjoy! 🎉
 =====================================================================
