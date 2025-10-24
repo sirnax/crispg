@@ -119,10 +119,6 @@ curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
 CODENAME="$(lsb_release -cs)"
 echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt ${CODENAME}-pgdg main" \
   > /etc/apt/sources.list.d/pgdg.list
-# Use jammy line on noble until noble-pgdg is fully populated
-if [[ "$CODENAME" = "noble" ]]; then
-  sed -i 's/noble-pgdg/jammy-pgdg/' /etc/apt/sources.list.d/pgdg.list
-fi
 
 apt-get update -qq
 
